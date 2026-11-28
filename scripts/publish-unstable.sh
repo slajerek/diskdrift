@@ -759,6 +759,8 @@ state_matches() {
 
 check_expected_state() {
     local attempt=1
+    local expected_contract="$WORK_DIR/expected-state-assets-contract.json"
+    local current_contract="$WORK_DIR/current-state-assets-contract.json"
     while [ "$attempt" -le "$RETRIES" ]; do
         if state_matches "$1" "$2" "$3"; then
             TAG_ETAG=$CURRENT_TAG_ETAG
@@ -770,6 +772,12 @@ check_expected_state() {
         fi
         attempt=$((attempt + 1))
     done
+    asset_contracts "$3" > "$expected_contract"
+    asset_contracts "$WORK_DIR/current-assets.json" > "$current_contract"
+    log 'state mismatch after convergence retries:'
+    diff -u "$1" "$WORK_DIR/current-tag.json" >&2 || true
+    diff -u "$2" "$WORK_DIR/current-release.json" >&2 || true
+    diff -u "$expected_contract" "$current_contract" >&2 || true
     concurrent_conflict
     return 1
 }
@@ -799,6 +807,9 @@ check_expected_release_state() {
         fi
         attempt=$((attempt + 1))
     done
+    log 'release state mismatch after convergence retries:'
+    diff -u "$expected_release" "$current_release" >&2 || true
+    diff -u "$expected_contract" "$current_contract" >&2 || true
     ROLLBACK_CONFLICT=1
     log 'release rollback refused to overwrite state changed by another actor'
     return 1
@@ -1454,7 +1465,7 @@ main() {
     if [ "$DRY_RUN" -eq 0 ] && [ -z "${GH_TOKEN:-}" ]; then
         usage
     fi
-    for tool in gh jq tar unzip zipinfo git awk cut tr wc find; do
+    for tool in gh jq tar unzip zipinfo git awk cut tr wc find diff; do
         command -v "$tool" >/dev/null 2>&1 || usage
     done
     hash_available || usage
