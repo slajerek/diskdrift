@@ -1093,7 +1093,7 @@ delete_old_assets() {
         asset_id=${OLD_ASSET_IDS[$asset_index]}
         check_expected_state "$TRANSACTION_TAG_FILE" "$TRANSACTION_RELEASE_FILE" "$TRANSACTION_ASSETS_FILE" || return 1
         MUTATION_ASSET_ID=$asset_id
-        if ! api_request old-asset-delete DELETE "repos/$REPO/releases/$RELEASE_ID/assets/$asset_id"; then
+        if ! api_request old-asset-delete DELETE "repos/$REPO/releases/assets/$asset_id"; then
             return 1
         fi
         refresh_release_etag || return 1
@@ -1313,7 +1313,7 @@ rollback_release() {
         fi
         MUTATION_ASSET_ID=$asset_id
         if ! api_request release-rollback-asset-delete DELETE \
-            "repos/$REPO/releases/$RELEASE_ID/assets/$asset_id"; then
+            "repos/$REPO/releases/assets/$asset_id"; then
             return 1
         fi
         transaction_remove_asset "$asset_id"
