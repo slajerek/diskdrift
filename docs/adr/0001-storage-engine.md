@@ -190,7 +190,11 @@ follow-up scan will add the full new snapshot and turn this one into a delta.
 
 - We own a file format: it is versioned (`DDS1` magic + kind byte; metadata
   `formatVersion`; `store.json` version), checksummed per block and per index, and
-  `snapshots verify` re-reads everything. Changing it needs a migration path.
+  `snapshots verify` re-reads everything. Opening a file for listing or for a
+  lineage check reads only header, trailer and index; streams validate each
+  block they decode (checksum, decoding, volume indexes, DDS2 canonical order
+  and index paths), so a read pays only for the blocks it uses. Changing it
+  needs a migration path.
 - Each scan pays a rebase (≈0.4 s per million entries) for the space savings;
   failures there leave the previous snapshot full and valid and are reported.
 - Old snapshots deep in a chain are slower to read (≤ 30 steps); diffs across
