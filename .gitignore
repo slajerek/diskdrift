@@ -31,3 +31,6 @@ perf.data*
 .claude/*
 !.claude/settings.json
 __pycache__/
+
+# Local development worktrees
+.worktrees/
