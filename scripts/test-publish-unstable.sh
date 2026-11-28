@@ -132,6 +132,12 @@ done
 
 [ -n "$endpoint" ] || { printf '%s\n' 'fake gh: missing endpoint' >&2; exit 1; }
 
+if [ "${FAKE_GH_REJECT_UNSAFE_CONDITIONALS:-0}" = 1 ] &&
+    [ "$method" != GET ] && { [ -n "$if_match" ] || [ -n "$if_none_match" ]; }; then
+    printf '%s\n' 'conditional request headers are not allowed on unsafe requests' >&2
+    exit 1
+fi
+
 emit() {
     status=$1
     body=$2
@@ -812,58 +818,27 @@ jq -e '.name == "actor release"' "$STATE/release.json" >/dev/null \
     || fail 'between-mutation conflict overwrote the actor release'
 
 make_neither_state
-export FAKE_GH_REQUIRE_ETAG=1
-export FAKE_GH_RACE_OPERATION=tag-create
-assert_status 6 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE"
-unset FAKE_GH_REQUIRE_ETAG
-unset FAKE_GH_RACE_OPERATION
-assert_eq "$(<"$STATE/precondition-failure")" 'resource already exists'
-jq -e '.object.sha == "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"' "$STATE/tag.json" >/dev/null \
-    || fail 'tag race did not preserve the actor tag'
-[ ! -f "$STATE/release.json" ] || fail 'tag race created a release'
-
-make_neither_state
-make_release_state
-export FAKE_GH_REQUIRE_ETAG=1
-export FAKE_GH_RACE_OPERATION=release-update
-assert_status 6 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE"
-unset FAKE_GH_REQUIRE_ETAG
-unset FAKE_GH_RACE_OPERATION
-assert_eq "$(<"$STATE/precondition-failure")" 'etag mismatch'
-[ ! -f "$STATE/tag.json" ] || fail 'release race did not roll back the candidate tag'
-jq -e '.name == "actor release"' "$STATE/release.json" >/dev/null \
-    || fail 'release race overwrote the actor release'
-
-make_neither_state
-export FAKE_GH_REQUIRE_ETAG=1
+export FAKE_GH_REJECT_UNSAFE_CONDITIONALS=1
 assert_status 0 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE"
-unset FAKE_GH_REQUIRE_ETAG
-[ ! -f "$STATE/precondition-failure" ] || fail 'publisher attempted a mutation without a conditional lease'
 assert_success_state
 
 make_neither_state
 make_release_state
-export FAKE_GH_REQUIRE_ETAG=1
 assert_status 0 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE"
-unset FAKE_GH_REQUIRE_ETAG
-[ ! -f "$STATE/precondition-failure" ] || fail 'release asset mutation lacked a conditional lease'
+unset FAKE_GH_REJECT_UNSAFE_CONDITIONALS
 assert_success_state
 
 make_neither_state
 make_release_state
-snapshot_state "$FIXTURE/before-etag-old-asset-rollback"
-export FAKE_GH_REQUIRE_ETAG=1
+snapshot_state "$FIXTURE/before-old-asset-rollback"
 assert_status 4 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE" --fault-after old-asset-delete
-unset FAKE_GH_REQUIRE_ETAG
-assert_state_restored "$FIXTURE/before-etag-old-asset-rollback" "$STATE" 'ETag old-asset rollback'
+assert_state_restored "$FIXTURE/before-old-asset-rollback" "$STATE" 'old-asset rollback'
 
 make_neither_state
 make_release_state
-snapshot_state "$FIXTURE/before-etag-candidate-rollback"
-export FAKE_GH_REQUIRE_ETAG=1
+snapshot_state "$FIXTURE/before-candidate-rollback"
 assert_status 4 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE" --fault-after candidate-upload
-unset FAKE_GH_REQUIRE_ETAG
-assert_state_restored "$FIXTURE/before-etag-candidate-rollback" "$STATE" 'ETag candidate rollback'
+assert_state_restored "$FIXTURE/before-candidate-rollback" "$STATE" 'candidate rollback'
 
 make_neither_state
 printf '{"ref":"refs/tags/unstable","object":{"type":"tag","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}\n' > "$STATE/tag.json"
@@ -883,16 +858,6 @@ assert_status 6 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-
 unset FAKE_GH_FAIL_OPERATION
 unset FAKE_GH_CONCURRENT_OPERATION
 [ ! -f "$STATE/assets/legacy.json" ] || fail 'baseline asset deletion was overwritten during rollback'
-
-make_neither_state
-make_release_state
-export FAKE_GH_REQUIRE_ETAG=1
-export FAKE_GH_RACE_OPERATION=release-rollback-update
-assert_status 6 run_publisher --repo owner/repo --sha "$CANDIDATE_SHA" --assets-dir "$CANDIDATE" --fault-after candidate-upload
-unset FAKE_GH_REQUIRE_ETAG
-unset FAKE_GH_RACE_OPERATION
-jq -e '.name == "actor release"' "$STATE/release.json" >/dev/null \
-    || fail 'release ETag conflict was overwritten during rollback'
 
 make_neither_state
 snapshot_state "$FIXTURE/before-signal-during-rollback"
