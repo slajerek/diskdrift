@@ -232,7 +232,15 @@ api_request() {
         : > "$error"
         API_HTTP_STATUS=
         API_ETAG=
-        if PUBLISH_OPERATION="$operation" gh api --method "$method" --include "$@" \
+        if [ "$method" = GET ]; then
+            if PUBLISH_OPERATION="$operation" gh api --method "$method" --include \
+                --header 'Cache-Control: no-cache' "$@" \
+                "$endpoint" >"$response" 2>"$error"; then
+                rc=0
+            else
+                rc=$?
+            fi
+        elif PUBLISH_OPERATION="$operation" gh api --method "$method" --include "$@" \
             "$endpoint" >"$response" 2>"$error"; then
             rc=0
         else
