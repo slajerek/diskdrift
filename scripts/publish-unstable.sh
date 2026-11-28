@@ -750,13 +750,20 @@ state_matches() {
 }
 
 check_expected_state() {
-    if ! state_matches "$1" "$2" "$3"; then
-        concurrent_conflict
-        return 1
-    fi
-    TAG_ETAG=$CURRENT_TAG_ETAG
-    RELEASE_ETAG=$CURRENT_RELEASE_ETAG
-    return 0
+    local attempt=1
+    while [ "$attempt" -le "$RETRIES" ]; do
+        if state_matches "$1" "$2" "$3"; then
+            TAG_ETAG=$CURRENT_TAG_ETAG
+            RELEASE_ETAG=$CURRENT_RELEASE_ETAG
+            return 0
+        fi
+        if [ "$attempt" -lt "$RETRIES" ]; then
+            retry_sleep
+        fi
+        attempt=$((attempt + 1))
+    done
+    concurrent_conflict
+    return 1
 }
 
 check_expected_release_state() {
@@ -768,19 +775,25 @@ check_expected_release_state() {
     local expected_contract="$WORK_DIR/expected-release-assets-contract.json"
     local current_contract="$WORK_DIR/current-release-assets-contract.json"
 
-    if ! inventory_state "$current_tag" "$current_release" "$current_assets" rollback; then
-        return 1
-    fi
-    asset_contracts "$expected_assets" > "$expected_contract"
-    asset_contracts "$current_assets" > "$current_contract"
-    if ! cmp -s "$expected_release" "$current_release" || \
-        ! cmp -s "$expected_contract" "$current_contract"; then
-        ROLLBACK_CONFLICT=1
-        log 'release rollback refused to overwrite state changed by another actor'
-        return 1
-    fi
-    RELEASE_ETAG=$CURRENT_RELEASE_ETAG
-    return 0
+    local attempt=1
+    while [ "$attempt" -le "$RETRIES" ]; do
+        if inventory_state "$current_tag" "$current_release" "$current_assets" rollback; then
+            asset_contracts "$expected_assets" > "$expected_contract"
+            asset_contracts "$current_assets" > "$current_contract"
+            if cmp -s "$expected_release" "$current_release" &&
+                cmp -s "$expected_contract" "$current_contract"; then
+                RELEASE_ETAG=$CURRENT_RELEASE_ETAG
+                return 0
+            fi
+        fi
+        if [ "$attempt" -lt "$RETRIES" ]; then
+            retry_sleep
+        fi
+        attempt=$((attempt + 1))
+    done
+    ROLLBACK_CONFLICT=1
+    log 'release rollback refused to overwrite state changed by another actor'
+    return 1
 }
 
 record_transaction_state() {
