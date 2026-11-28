@@ -367,7 +367,7 @@ case "$method $endpoint" in
         response_failure || true
         emit 200 "$(<"$STATE/release.json")" "$(etag_for_file "$STATE/release.json")"
         ;;
-    "DELETE repos/$REPO/releases/"*"/assets/"*)
+    "DELETE repos/$REPO/releases/assets/"*)
         asset_id=${endpoint##*/}
         race_before_mutation
         check_precondition "$STATE/release.json"
