@@ -16,10 +16,16 @@ serde_json.workspace = true
 serde_path_to_error = "0.1"
 thiserror.workspace = true
 chrono.workspace = true
+crc32fast.workspace = true
+fastrand.workspace = true
 libc.workspace = true
 memchr.workspace = true
 regex-automata.workspace = true
 unicode-normalization.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+blake3.workspace = true
+crossbeam-channel.workspace = true
 
 [dev-dependencies]
 diskdrift-core = { workspace = true, features = ["testutil"] }
