@@ -17,11 +17,15 @@ clap.workspace = true
 libc.workspace = true
 zstd.workspace = true
 crc32fast.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
 heed = "0.22"
 mimalloc = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 diskdrift-core = { workspace = true, features = ["testutil"] }
