@@ -1,8 +1,7 @@
 # ADR 0003: Portable records, paths and store version 4
 
-- Status: **accepted; wire layout provisional until the format-freeze gate**
-  (2026-10-26). No DDS2 writer may ship before that gate appends golden bytes
-  and benchmark results to this ADR.
+- Status: **accepted; wire layout frozen** (2026-10-31). DDS2 schema 1 is
+  released with store v4; future incompatible layouts require a new schema.
 - Scope: the portable record/store contract used by baseline and later Linux
   and Windows diagnostics.
 - Related decisions: ADR 0001 (binary reverse-delta store) and ADR 0002 (disk
@@ -118,12 +117,62 @@ ordering for Unix or numeric-`u16` ordering for Windows; they never compare
 UTF-16LE payload bytes. Delta files use the same path encoding and record schema
 as their lineage. A reader rejects a delta/base edge whose descriptors differ.
 
-The format-freeze gate appends exact schema-1 column transforms and golden byte
-fixtures to this ADR after Windows names/file IDs and publication behavior are
-validated and footprint/RSS benchmarks pass. No DDS2 writer ships before that
-gate.
+Schema-1 transforms and golden byte fixtures are enforced by
+`dds2_golden.rs`. The 2026-10-31 macOS full release benchmark gate (one million
+records, five trials) recorded DDS2 at 17,903,616 bytes versus DDS1 at
+27,942,912 bytes, 54,296,576 bytes peak RSS versus 68,960,256 bytes, 478.04 ms
+import versus 478.40 ms, and 199.02 ms read versus 176.05 ms. Those results
+pass the 110% footprint/RSS and 115% time limits; native Windows evidence is
+enforced by the portability workflow before release publication.
 Future incompatible layouts receive a new record-schema number and never
 reinterpret schema 1.
+
+#### Snapshot size on real trees (2026-11-04)
+
+The gate above uses synthetic records with whole-second timestamps. Real
+trees are different: a scan of `~/Library/Developer` (491,518 entries)
+stored 4.64 MB as DDS1 and 8.20 MB as DDS2, and the reporting user's
+10.09M-entry snapshot is 140 MB as DDS2 against 94 MB re-encoded as DDS1.
+Compressing every column on its own per block
+(`benches/diskdrift-bench/examples/dds2_columns.rs`) attributes the
+difference:
+
+| column (B/entry) | `~/Library/Developer` | user snapshot |
+|---|---:|---:|
+| mtime nanoseconds (new) | 3.47 | 2.12 |
+| btime nanoseconds (new) | 2.68 | 1.59 |
+| allocated size (delta from the previous record instead of predicted from the size) | +0.42 | +0.38 |
+| availability bits (new) | 0.12 | 0.08 |
+| link count packed with volume | +0.12 | 0.00 |
+| everything else | ±0.1 | ±0.05 |
+
+About 85 % of the growth is the sub-second timestamps. They are new data that
+diff (modification at the common resolution) and move detection (birth time
+at the common resolution) use, and they are near their entropy floor: 91 % of
+modification times carry full nanoseconds (about 30 random bits); the
+schema-1 transforms (mtime nanoseconds as a delta from the previous record,
+btime nanoseconds relative to mtime nanoseconds) measured smaller than raw
+values, combined 64-bit nanosecond deltas, deltas from the previous birth
+time and power-of-ten scaling.
+
+Two writer changes that need no format change took the rest that was safe to
+take (the bytes a schema-1 reader decodes are unchanged):
+
+- a records block is written as concatenated zstd frames, one for the header
+  (context and column lengths) and one per non-empty column. Decompressing a
+  block yields exactly the same raw bytes, since zstd decodes concatenated
+  frames, so every reader, old builds included, reads both layouts; and
+- a record without a link count repeats the previous record's link count in
+  the packed column instead of zero. The reader ignores that payload.
+
+Result: `~/Library/Developer` 8.20 → 7.76 MB (−5.4 %), user snapshot
+139.7 → 134.0 MB (−4.1 %), the gate's synthetic DDS2 row 17.90 → 17.00 MB
+(import 356 → 364 ms, read 102 → 99 ms, peak RSS unchanged). DDS2 stays about
+1.4–1.7× DDS1 on real trees; that remainder is the nanosecond timestamps.
+Predicting the allocated size from the logical size, as DDS1 does, would save
+another 0.4 B/entry (2.5–3 %), but it changes a schema-1 transform. It needs
+record schema 2 and a fence so that builds that know only schema 1 refuse such
+a store as a whole rather than marking its snapshots damaged; it is deferred.
 
 #### Metadata v3 volume table and registry v2
 
@@ -152,6 +201,65 @@ evidence and namespace scope; macOS keeps ADR 0002 identity. Display strings
 are never exact identity. Legacy weak or lossy identity is strengthened only
 through the existing same/new/merge confirmation flow.
 
+#### Volume tables across snapshots
+
+A volume table is per snapshot. A new scan lists every volume mounted when
+it starts plus the root's volume, because the walk stores each entry's index
+and the table is fixed before the walk. Nothing is carried over from older
+scans. Simulator runtimes, cryptex and Time Machine snapshot mounts, disk
+images and USB sticks therefore make tables differ in length and order
+between scans of one root.
+
+Two snapshots relate their tables by volume identity, never by position
+(`SnapshotMeta::volume_remap`):
+
+- tables that name the same (index, platform, identity) at every slot map
+  index to index; this is the rule every metadata-v3 delta was written under,
+  and it stays exact for the repaired legacy tables that name the root twice;
+- otherwise each volume maps to the slot of the other table with the same
+  identity bytes: its own index when that slot matches, else the first match;
+- legacy platform `unix` with `posix_inode64` is the same platform as a
+  native POSIX platform with `posix_inode64` (DDS1 history was written by the
+  same walker);
+- an `unrecorded-legacy-volume-*` placeholder (legacy repair) matches nothing
+  and conflicts with nothing. In tables that match index by index it still
+  maps to itself: a delta between them was written by position and must
+  decode that way, and records at one path compare as they are. Pairing
+  files by ID across scans (moves) is separate: a comparison passes the
+  newer table's placeholder slots to core (`DiffOptions::unpaired_volumes`,
+  from `SnapshotMeta::unpaired_volumes`), and files there are never paired;
+- a volume the other table does not list maps past the end of that table, so
+  its records never equal, move-pair or hardlink-pair with a record of the
+  other snapshot;
+- the only fence is one identity naming volumes of different platforms.
+
+Capabilities across differing tables: timestamps compare at the coarsest
+resolution of any volume of either table, allocated deltas need every volume
+of both tables to report allocation, and file IDs are comparable when every
+matched pair has the same scheme and scope.
+
+The remap is applied in storage, before core sees a stream. Comparisons map
+the older stream into the newer table (`Store::records_compared_with`). A
+reverse delta maps its base's records into its own table before the ops are
+computed and again before they apply; the ops and every reconstructed record
+carry the delta's own indexes, so reconstruction is exact. Such a delta's
+metadata is written as **metadata-v4**: metadata-v3 plus this one rule. Only
+deltas whose base table does not match by index get v4; everything else stays
+v3, and existing stores need no migration. A delta across differing tables
+that is still v3 was written under the index rule and is refused as before.
+Builds that know only v3 reject a store holding v4 metadata as a whole rather
+than reading such a delta with the wrong indexes.
+
+**Compatibility consequence, stated plainly:** one metadata-v4 document
+anywhere in a store makes every build that knows only metadata-v3 refuse the
+whole store, not just that snapshot: no listing, no diff, no scan. It happens
+as soon as one reverse delta is written across differing tables, which is the
+normal case once volumes come and go between scans. There is no downgrade
+path short of removing that snapshot (and its dependents) with a v4-aware
+build. The legacy metadata repair therefore never writes metadata-v4: it
+keeps legacy snapshots at metadata-v3, and leaves a chain whose tables
+cannot agree index by index as it is.
+
 #### DDS1 interpretation
 
 DDS1 is decoded into the portable in-memory record before comparison. The
@@ -172,6 +280,115 @@ Other DDS1 record flags retain their existing meanings. A zero size, allocation,
 mtime or link count without `STAT_ERROR` remains an observed value; only the
 documented sentinels above become unavailable.
 
+#### Legacy metadata repair, and how reads see it before it is persisted
+
+The first v4 migration gave legacy snapshots a one-slot volume table and, for
+reports without an envelope, erased their counts. The repair
+(`store/repair.rs`) rebuilds the tables from the stored records and recounts
+erased counts; it is persisted under the writer lock (scan, remove, prune,
+compact, disk edits). Reads must not write, so a read-only open applies the
+same repair in memory to the metadata it lists, and caches it for the life of
+the `Store`:
+
+- volume tables, and DAMAGED for corrupt data, are exactly what the
+  persisted repair writes, so every snapshot reads and compares as it will
+  afterwards;
+- erased counts are recomputed only for full snapshots, whose records the
+  table pass reads anyway. Recounting a delta means reconstructing it: on
+  the reporting user's store the full repair takes about 5 s, the view
+  about 0.5 s, and a read-time view would pay that on every command. Until a writer persists the repair, those counts stay labelled
+  unknown and are displayed as "not recorded", never as zero.
+
+A store without the damage pays one metadata check. Counts labelled unknown
+(also those of a cancelled scan) are never displayed as measured zeros.
+
+The repair's rules (it rewrites metadata permanently, so it only writes what
+the stored data proves):
+
+- **Groups.** The legacy snapshots of one disk are repaired together, since
+  each legacy scan numbered devices starting from the previous scan's. A
+  snapshot without a disk ID is grouped only with the snapshots its delta
+  chain links it to. A base outside the group (not usable, another disk,
+  other data) is a fixed point: it is never changed, and a chain that
+  reaches it is left as it is rather than failed against it.
+- **Tables.** One length per group. A slot carries the root descriptor only
+  in snapshots whose own root record uses it; everywhere else, including a
+  slot that holds the root in another scan of the disk (a reboot changes
+  device numbers, so that slot may have been another volume then), it is an
+  `unrecorded-legacy-volume-*` placeholder. All snapshots whose root uses a
+  slot name one volume there (the newest one's identity; a snapshot whose
+  root is another volume is left as it is), so their tables agree index by
+  index and their metadata-v3 delta chains stay valid. Each snapshot keeps
+  its own descriptor (mount point, aliases) at that slot and as its root
+  descriptor: only the identity has to agree. A delta
+  whose root uses another slot than its base's cannot agree without naming
+  the root on a slot that was another volume; it is left as it is (a v4
+  remap would make older builds refuse the store, see above).
+- **DAMAGED** is written only for proven corruption of the snapshot's own
+  data file: a checksum, decode or header error while every block of it is
+  read, or a full snapshot whose records do not start with a root. The
+  status and error it had before stay in the error text. An I/O error, a
+  missing file, a base that cannot be read or a table that cannot agree
+  leaves the snapshot's metadata untouched.
+- **Chains stay whole.** The repair rewrites every readable snapshot of a
+  group, also those whose metadata looks healthy. A base is not rewritten
+  while a delta stored on it keeps a table that the rewrite would make
+  unreadable: it waits with the delta when its old form reads (so the delta
+  does too), or while the delta is tried again (an I/O error). After the
+  delta's last attempt the base is repaired without it, and the delta is
+  reported as left behind.
+- **Retries.** A snapshot left as it is is reported and tried again by later
+  writer locks (a read error is also retried once at once), at most three
+  times per repair revision, also when its metadata looks healthy (a delta
+  that held its base back, or one left behind by its base's rewrite). The
+  store-root file `legacy-repair.json` counts the attempts; it only limits
+  retries, older builds ignore it, and deleting it makes the next writer lock
+  try again. A snapshot whose metadata looks damaged but whose data is not
+  legacy data is recorded there once, so it is not selected on every lock.
+- **Interruptions.** Before its first metadata write a run lists in the
+  ledger every snapshot it is about to rewrite; the next run selects them,
+  and any metadata-v3 delta whose table no longer matches its base's, so a
+  crash or a full disk partway through is finished by the next writer lock.
+  If the list cannot be written, the run writes nothing. A migration runs
+  the repair on its staged view only: one writer lock spends at most one
+  attempt.
+- **Failures.** A failure of one disk's group leaves that disk as it was and
+  is reported; it never fails the writer lock. Only a crash, or metadata that
+  cannot be listed at all, does.
+- **Notices.** The repair reports when it starts, what it left or marked,
+  and when it ends (nothing when it read and wrote nothing) (`diskdrift_storage::observe_repairs`;
+  `diskdrift_app::maintenance` words it). The CLI prints the notices on
+  stderr; the TUI shows them in its event line. On the reporting user's store
+  the persisted repair takes about 5 s (release build).
+
+#### Directory sizes from older bulk listings
+
+A directory's own logical size is zero by definition: the walker counts
+contents through the children and never reads a directory's logical length
+from the OS. Its own allocated size is what the lister observes (`lstat`
+blocks, `ATTR_DIR_ALLOCSIZE`, `AllocationSize`). It is unavailable only when
+the filesystem does not report it.
+
+Before this rule was enforced, the macOS `getattrlistbulk` lister wrote DDS2
+directory records without either size bit. `top` and `diff` then treated
+every directory as unmeasured. Such snapshots stay as stored. On read
+(`Store::records`, `records_as`, `records_under`), a record gets the
+following availability when it is a directory, has no `STAT_ERROR`, has
+neither size bit, and belongs to a snapshot whose `options.lister` is
+`getattrlistbulk`:
+
+| Field | Read as |
+|---|---|
+| logical size | observed 0, by the definition above |
+| allocated size, on the scan's root volume when it is APFS | observed 0: APFS reports no allocation blocks for directories |
+| allocated size, on any other volume (for example a skipped mount point) | unavailable, because nothing measured it |
+
+No other writer produces that pattern. DDS1 decoding, `StdLister`, the
+Windows lister and the current bulk lister set at least the logical size. So
+the rule cannot reinterpret a genuinely unmeasured value. The rule applies at
+read time only. Deltas, rebases and compaction copy the stored records
+unchanged, so no derived value is written back as if it had been observed.
+
 #### Comparison rules
 
 Path encoding, canonical component order, unknown record schema and
@@ -186,7 +403,15 @@ two instants are quantized with Euclidean division by the larger resolution
 before equality is tested. Thus DDS1 seconds versus DDS2 nanoseconds does not
 mark an unchanged file modified. Only fields available on both sides
 participate in content equality; an availability change is reported as metadata
-coverage, not silently as a content modification.
+coverage, not silently as a content modification. The file ID is not part of
+content equality. A file replaced in place (an atomic save) with the same
+kind, sizes and timestamps is unchanged for a space diff, as it was for DDS1.
+Storage equality (`exactly_equal`) still keeps the new ID.
+
+A move is a deleted and an added file with the same scoped file ID, the same
+observed allocated size and the same birth time at the common resolution.
+The modification time is not compared: a file moved and then written in
+place is the same file.
 
 Different allocation semantics make allocated-byte deltas non-equivalent, but
 do not prevent path/logical-size comparison. Diff, delta, rebase, remove and
