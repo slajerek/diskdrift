@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs DiskDrift, rebuilding it first if the sources changed. macOS only for now.
+# Runs DiskDrift, rebuilding it first if the sources changed.
 #
 #   ./run.sh                  full-screen TUI
 #   ./run.sh <command> ...    any CLI command, e.g. ./run.sh scan / or ./run.sh diff
@@ -8,7 +8,10 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
 # Only announce a build when the release binary may actually need rebuilding.
-binary="$here/target/release/diskdrift"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) binary="$here/target/release/diskdrift.exe" ;;
+    *) binary="$here/target/release/diskdrift" ;;
+esac
 needs_build=0
 if [[ ! -x "$binary" ]]; then
     needs_build=1
@@ -39,4 +42,4 @@ fi
 if [[ $# -eq 0 ]]; then
     set -- tui
 fi
-exec "$here/target/release/diskdrift" "$@"
+exec "$binary" "$@"

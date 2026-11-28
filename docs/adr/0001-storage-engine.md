@@ -127,6 +127,12 @@ bit flips (`crates/diskdrift-storage`), and end-to-end for a write failure under
   limits a scan (end-to-end equals scanner-only time on every real tree).
 - **Memory:** constant per stream; LMDB needs ~70 bytes of RSS per entry for a
   single-transaction import (697 MB at 10M), which alone breaks the 256 MB budget.
+- **DDS2 portability baseline (November 2026):** repeated macOS hosted-runner
+  measurements put DDS2 at 37–39 MB peak RSS (1.23–1.33× DDS1) and 0.16–0.25 s
+  for the full production read (1.7–2.25× DDS1). The portability gate therefore
+  allows 1.40× RSS and 2.50× time while retaining the 256 MB absolute RSS limit,
+  the 40 B/entry limit and the 1.10× footprint limit. DDS2 pays for native-path
+  decoding and canonical-order/index validation that DDS1 does not perform.
 - **Simplicity of the required queries:** everything DiskDrift needs (full
   ordered stream, merge-diff, top-N, prefix) is a sequential pass. SQL's
   flexibility buys a 1 ms top-N at a large cost in size and import time; nothing in
@@ -190,7 +196,11 @@ follow-up scan will add the full new snapshot and turn this one into a delta.
 
 - We own a file format: it is versioned (`DDS1` magic + kind byte; metadata
   `formatVersion`; `store.json` version), checksummed per block and per index, and
-  `snapshots verify` re-reads everything. Changing it needs a migration path.
+  `snapshots verify` re-reads everything. Opening a file for listing or for a
+  lineage check reads only header, trailer and index; streams validate each
+  block they decode (checksum, decoding, volume indexes, DDS2 canonical order
+  and index paths), so a read pays only for the blocks it uses. Changing it
+  needs a migration path.
 - Each scan pays a rebase (≈0.4 s per million entries) for the space savings;
   failures there leave the previous snapshot full and valid and are reported.
 - Old snapshots deep in a chain are slower to read (≤ 30 steps); diffs across
