@@ -182,15 +182,6 @@ fault_after() {
     return 0
 }
 
-require_etag() {
-    if [ -n "$1" ]; then
-        return 0
-    fi
-    CONCURRENT_CONFLICT=1
-    log 'GitHub response did not provide a mutation ETag; refusing to mutate'
-    return 1
-}
-
 has_stage() {
     case "$1" in
         before-tag-mutation|before-release-mutation|tag-create|tag-update|release-create|release-update|old-asset-delete|candidate-upload|tag-rollback|release-rollback)
@@ -330,10 +321,8 @@ upload_asset() {
     MUTATION_ASSET_ID=
     MUTATION_ASSET_NAME=$name
     MUTATION_ASSET_BYTES=$path
-    require_etag "$RELEASE_ETAG" || return 1
     if ! api_request candidate-asset-upload POST \
         "$RELEASE_UPLOAD_URL" \
-        --header "If-Match: $RELEASE_ETAG" \
         --header "Content-Type: $content_type" \
         --raw-field "name=$name" --raw-field "label=" --input "$path"; then
         return 1
@@ -408,7 +397,6 @@ refresh_release_etag() {
     local preserved_body=$API_BODY
     api_request release-etag-refresh GET "repos/$REPO/releases/$RELEASE_ID" || return 1
     RELEASE_ETAG=$API_ETAG
-    require_etag "$RELEASE_ETAG" || return 1
     API_BODY=$preserved_body
 }
 
@@ -982,9 +970,11 @@ mutate_tag() {
         payload="$WORK_DIR/tag-update.json"
         jq -n --arg sha "$CANDIDATE_SHA" '{sha: $sha, force: true}' > "$payload"
         TAG_MUTATION_PENDING=1
-        require_etag "$TAG_ETAG" || return 1
+        # GitHub rejects conditional headers on this unsafe endpoint. The
+        # immediately preceding state check and the post-mutation inventory
+        # provide the conflict detection available through the REST API.
         api_request tag-update PATCH "repos/$REPO/git/refs/tags/$CHANNEL" \
-            --header "If-Match: $TAG_ETAG" --input "$payload" || return 1
+            --input "$payload" || return 1
         TAG_ETAG=$API_ETAG
         fault_after tag-update || return 1
     else
@@ -993,7 +983,7 @@ mutate_tag() {
             '{ref: $ref, sha: $sha}' > "$payload"
         TAG_MUTATION_PENDING=1
         api_request tag-create POST "repos/$REPO/git/refs" \
-            --header 'If-None-Match: *' --input "$payload" || return 1
+            --input "$payload" || return 1
         TAG_ETAG=$API_ETAG
         fault_after tag-create || return 1
     fi
@@ -1031,7 +1021,6 @@ mutate_release() {
     local payload
     if [ "$RELEASE_EXISTS" -eq 1 ]; then
         RELEASE_TOUCHED=1
-        require_etag "$RELEASE_ETAG" || return 1
         payload="$WORK_DIR/release-update.json"
         release_payload > "$payload"
         jq 'del(.tag_name)' "$payload" > "$WORK_DIR/release-update-no-tag.json"
@@ -1039,7 +1028,6 @@ mutate_release() {
         release_fields_from_json "$WORK_DIR/release-merged.json" > "$WORK_DIR/release-expected-fields.json"
         MUTATION_RELEASE_FILE="$WORK_DIR/release-expected-fields.json"
         if ! api_request release-update PATCH "repos/$REPO/releases/$RELEASE_ID" \
-            --header "If-Match: $RELEASE_ETAG" \
             --input "$WORK_DIR/release-update-no-tag.json"; then
             return 1
         fi
@@ -1054,7 +1042,7 @@ mutate_release() {
         MUTATION_RELEASE_FILE="$WORK_DIR/release-expected-fields.json"
         RELEASE_TOUCHED=1
         if ! api_request release-create POST "repos/$REPO/releases" \
-            --header 'If-None-Match: *' --input "$payload"; then
+            --input "$payload"; then
             return 1
         fi
         RELEASE_ID=$(jq -r '.id // empty' "$API_BODY")
@@ -1073,9 +1061,7 @@ delete_old_assets() {
         asset_id=${OLD_ASSET_IDS[$asset_index]}
         check_expected_state "$TRANSACTION_TAG_FILE" "$TRANSACTION_RELEASE_FILE" "$TRANSACTION_ASSETS_FILE" || return 1
         MUTATION_ASSET_ID=$asset_id
-        require_etag "$RELEASE_ETAG" || return 1
-        if ! api_request old-asset-delete DELETE "repos/$REPO/releases/$RELEASE_ID/assets/$asset_id" \
-            --header "If-Match: $RELEASE_ETAG"; then
+        if ! api_request old-asset-delete DELETE "repos/$REPO/releases/$RELEASE_ID/assets/$asset_id"; then
             return 1
         fi
         refresh_release_etag || return 1
@@ -1160,15 +1146,12 @@ rollback_tag() {
     fi
 
     if [ "$TAG_EXISTS" -eq 1 ]; then
-        require_etag "$TAG_ETAG" || return 1
         payload="$WORK_DIR/tag-rollback.json"
         jq -n --arg sha "$TAG_SHA" '{sha: $sha, force: true}' > "$payload"
         api_request tag-rollback-update PATCH "repos/$REPO/git/refs/tags/$CHANNEL" \
-            --header "If-Match: $TAG_ETAG" --input "$payload"
+            --input "$payload"
     else
-        require_etag "$TAG_ETAG" || return 1
-        api_request tag-rollback-delete DELETE "repos/$REPO/git/refs/tags/$CHANNEL" \
-            --header "If-Match: $TAG_ETAG"
+        api_request tag-rollback-delete DELETE "repos/$REPO/git/refs/tags/$CHANNEL"
     fi
     status=$?
     [ "$status" -eq 0 ] || return "$status"
@@ -1261,9 +1244,7 @@ rollback_release() {
         if ! rollback_assets_are_owned "$current_assets"; then
             return 1
         fi
-        require_etag "$RELEASE_ETAG" || return 1
-        api_request release-rollback DELETE "repos/$REPO/releases/$RELEASE_ID" \
-            --header "If-Match: $RELEASE_ETAG"
+        api_request release-rollback DELETE "repos/$REPO/releases/$RELEASE_ID"
         return $?
     fi
 
@@ -1299,10 +1280,8 @@ rollback_release() {
             continue
         fi
         MUTATION_ASSET_ID=$asset_id
-        require_etag "$RELEASE_ETAG" || return 1
         if ! api_request release-rollback-asset-delete DELETE \
-            "repos/$REPO/releases/$RELEASE_ID/assets/$asset_id" \
-            --header "If-Match: $RELEASE_ETAG"; then
+            "repos/$REPO/releases/$RELEASE_ID/assets/$asset_id"; then
             return 1
         fi
         transaction_remove_asset "$asset_id"
@@ -1315,9 +1294,7 @@ rollback_release() {
     fi
     jq 'del(.release_id)' "$BASELINE_RELEASE_FILE" > "$WORK_DIR/release-rollback-expected.json"
     MUTATION_RELEASE_FILE="$WORK_DIR/release-rollback-expected.json"
-    require_etag "$RELEASE_ETAG" || return 1
     if ! api_request release-rollback-update PATCH "repos/$REPO/releases/$RELEASE_ID" \
-        --header "If-Match: $RELEASE_ETAG" \
         --input "$RELEASE_FIELDS"; then
         return 1
     fi
@@ -1345,9 +1322,7 @@ rollback_release() {
         MUTATION_ASSET_BYTES=$payload
         MUTATION_ASSET_METADATA=$metadata
         MUTATION_ASSET_ID=
-        require_etag "$RELEASE_ETAG" || return 1
         upload_args=(
-            --header "If-Match: $RELEASE_ETAG"
             --header "Content-Type: $(jq -r '.content_type // "application/octet-stream"' "$metadata")"
             --raw-field "name=$old_name"
         )
