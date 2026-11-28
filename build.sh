@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
-# Builds DiskDrift (release by default). macOS only for now.
+# Builds DiskDrift (release by default).
 #
 #   ./build.sh            release build -> target/release/diskdrift
 #   ./build.sh --debug    debug build   -> target/debug/diskdrift
 #   ./build.sh --test     release build, then all tests and clippy
 set -euo pipefail
 cd "$(dirname "$0")"
-
-if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "build.sh: only macOS is supported for now" >&2
-    exit 1
-fi
 
 if ! command -v cargo >/dev/null 2>&1; then
     # rustup installs here; a shell started before the install may lack it in PATH.
@@ -44,4 +39,8 @@ if [[ "$run_tests" == 1 ]]; then
     cargo clippy --all-targets -- -D warnings
 fi
 
-echo "Built: target/$profile/diskdrift"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) binary="diskdrift.exe" ;;
+    *) binary="diskdrift" ;;
+esac
+echo "Built: target/$profile/$binary"
